@@ -1,0 +1,94 @@
+package hertz
+
+import (
+	"context"
+	"crypto/tls"
+	"net"
+	"testing"
+
+	"github.com/cloudwego/hertz/pkg/app"
+	"github.com/cloudwego/hertz/pkg/app/server"
+	"github.com/cloudwego/hertz/pkg/common/test/mock"
+	"github.com/spf13/viper"
+)
+
+type testPeer struct {
+	*mock.Conn
+	address string
+}
+
+func (p testPeer) RemoteAddr() net.Addr { return &net.TCPAddr{IP: net.ParseIP(p.address), Port: 1234} }
+
+type tlsPeer struct{ testPeer }
+
+func (p tlsPeer) Handshake() error { return nil }
+func (p tlsPeer) ConnectionState() tls.ConnectionState {
+	return tls.ConnectionState{HandshakeComplete: true}
+}
+
+// 同时覆盖直连 TLS、可信末跳以及缺失或多值的协议和来源。
+func TestIPAccessVerifiedTransport(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	viper.Set("security.allowIpAccess", true)
+	viper.Set("security.allowedIpHosts", []string{"192.0.2.11:9443"})
+	viper.Set("security.ipAccessExpiresAt", "2099-01-01T00:00:00Z")
+	viper.Set("security.trustedProxies", []string{"192.0.2.4/30"})
+	h := server.New()
+	h.POST("/client", MustMiddleware(), func(ctx context.Context, c *app.RequestContext) {
+		c.String(200, ApprovedHost(c))
+	})
+	for _, tc := range []struct {
+		name         string
+		trusted, tls bool
+		real, proto  []string
+		status       int
+	}{
+		{"direct TLS", false, true, nil, nil, 200},
+		{"untrusted", false, false, []string{"203.0.113.8"}, []string{"https"}, 403},
+		{"trusted", true, false, []string{"203.0.113.8"}, []string{"https"}, 200},
+		{"missing real IP", true, false, nil, []string{"https"}, 403},
+		{"invalid real IP", true, false, []string{"bad"}, []string{"https"}, 403},
+		{"multiple IPs", true, false, []string{"203.0.113.8", "203.0.113.9"}, []string{"https"}, 403},
+		{"multiple protocols", true, false, []string{"203.0.113.8"}, []string{"https", "https"}, 403},
+		{"TLS upstream only", true, true, []string{"203.0.113.8"}, []string{"http"}, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := h.Engine.NewContext()
+			peer := testPeer{mock.NewConn(""), "198.51.100.88"}
+			if tc.trusted {
+				peer.address = "192.0.2.5"
+			}
+			if tc.tls {
+				c.SetConn(tlsPeer{peer})
+			} else {
+				c.SetConn(peer)
+			}
+			c.Request.SetRequestURI("/client")
+			c.Request.Header.SetMethod("POST")
+			c.Request.Header.SetHost("192.0.2.11:9443")
+			c.Request.Header.Set("X-Forwarded-Host", "unrelated.example")
+			for _, v := range tc.real {
+				c.Request.Header.Add("X-Real-IP", v)
+			}
+			for _, v := range tc.proto {
+				c.Request.Header.Add("X-Forwarded-Proto", v)
+			}
+			h.Engine.ServeHTTP(context.Background(), c)
+			if c.Response.StatusCode() != tc.status {
+				t.Fatalf("HTTP %d", c.Response.StatusCode())
+			}
+			if tc.status == 200 && string(c.Response.Body()) != "192.0.2.11:9443" {
+				t.Fatal("未保留已验证入口")
+			}
+			if tc.status == 403 && string(c.Response.Header.Peek("Cache-Control")) != "no-store" {
+				t.Fatal("拒绝响应不应缓存")
+			}
+		})
+	}
+	for _, value := range []string{"*", "0.0.0.0/0", "::/0", "0.0.0.0", "proxy.example.test"} {
+		if _, err := parseProxies([]string{value}); err == nil {
+			t.Errorf("不能信任 %s", value)
+		}
+	}
+}
