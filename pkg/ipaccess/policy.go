@@ -14,19 +14,22 @@ import (
 // Policy 为启动时编译的只读策略。零值允许域名，拒绝所有 IP 入口。
 type Policy struct {
 	hosts map[netip.AddrPort]string
-	until time.Time
+	until *time.Time // nil 表示不设截止时间，显式配置的零时刻仍按已到期处理。
 }
 
-// New 只接收明确的目标 IP 和端口，禁止 URL、网段和通配符。缺少授权条件时保持域名可用。
+// New 先核对开关和目标名单，再选择是否限制有效期。即使长期有效，也必须校验每个 IP 和端口。
 func New(enabled bool, hosts []string, expiresAt string) (Policy, error) {
-	if !enabled || len(hosts) == 0 || strings.TrimSpace(expiresAt) == "" {
+	if !enabled || len(hosts) == 0 {
 		return Policy{}, nil
 	}
-	until, err := time.Parse(time.RFC3339, strings.TrimSpace(expiresAt))
-	if err != nil {
-		return Policy{}, errors.New("security.ipAccessExpiresAt 必须是带时区的 RFC3339 时间")
+	p := Policy{hosts: make(map[netip.AddrPort]string, len(hosts))}
+	if value := strings.TrimSpace(expiresAt); value != "" {
+		until, err := parseExpiresAt(value)
+		if err != nil {
+			return Policy{}, err
+		}
+		p.until = &until
 	}
-	p := Policy{hosts: make(map[netip.AddrPort]string, len(hosts)), until: until}
 	for i, host := range hosts {
 		target, valid := parseAuthority(strings.TrimSpace(host))
 		if !valid || !target.IsValid() {
@@ -42,9 +45,29 @@ func New(enabled bool, hosts []string, expiresAt string) (Policy, error) {
 	return p, nil
 }
 
-// Active 在每次 IP 请求时核对截止时间，到期自动拒绝。手动更改配置需重启进程。
+// parseExpiresAt 保留 RFC3339 指定的时区。无时区的标准日期时间固定按北京时间解析，
+// 避免容器时区或系统时区数据库差异改变实际截止时刻。
+func parseExpiresAt(value string) (time.Time, error) {
+	if until, err := time.Parse(time.RFC3339, value); err == nil {
+		return until, nil
+	}
+	beijing := time.FixedZone("UTC+08:00", 8*60*60)
+	until, err := time.ParseInLocation(time.DateTime, value, beijing)
+	// Go 解析时允许小数秒和部分非定长写法，回显比对确保新格式严格精确到秒。
+	if err != nil || until.Format(time.DateTime) != value {
+		return time.Time{}, errors.New("security.ipAccessExpiresAt 须使用北京时间 YYYY-MM-DD HH:mm:ss 或带时区的 RFC3339 时间")
+	}
+	return until, nil
+}
+
+// HasExpiry 供启动日志区分已设置期限和长期有效，开关及名单状态仍由 Active 判断。
+func (p Policy) HasExpiry() bool {
+	return p.until != nil
+}
+
+// Active 没有获批入口时始终拒绝。设置期限后每次请求核对时间，截止时刻起拒绝新请求。
 func (p Policy) Active(now time.Time) bool {
-	return len(p.hosts) > 0 && now.Before(p.until)
+	return len(p.hosts) > 0 && (p.until == nil || now.Before(*p.until))
 }
 
 // Authorize 返回获批的 IP 地址和入口判定。域名返回空地址，继续使用原有域名与鉴权策略。

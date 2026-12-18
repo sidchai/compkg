@@ -30,7 +30,13 @@ func MustMiddleware() app.HandlerFunc {
 	v := viper.GetViper()
 	enabled := v.GetBool("security.allowIpAccess")
 	hosts := v.GetStringSlice("security.allowedIpHosts")
-	policy, err := ipaccess.New(enabled, hosts, v.GetString("security.ipAccessExpiresAt"))
+	// GetString 可能把错误类型（例如数组）转成空串，不能将误配当作长期授权。
+	raw := v.Get("security.ipAccessExpiresAt")
+	expiresAt, isString := raw.(string)
+	if enabled && len(hosts) > 0 && raw != nil && !isString {
+		panic("security.ipAccessExpiresAt 须为带引号的时间字符串或空字符串")
+	}
+	policy, err := ipaccess.New(enabled, hosts, expiresAt)
 	if err != nil {
 		panic(err)
 	}
@@ -38,7 +44,7 @@ func MustMiddleware() app.HandlerFunc {
 	if err != nil {
 		panic(err)
 	}
-	log.Printf("客户入口 allowIpAccess=%t 生效=%t 目标数量=%d 可信代理数量=%d", enabled, policy.Active(time.Now()), len(hosts), len(proxies))
+	log.Printf("客户入口 allowIpAccess=%t 生效=%t 设置截止时间=%t 目标数量=%d 可信代理数量=%d", enabled, policy.Active(time.Now()), policy.HasExpiry(), len(hosts), len(proxies))
 	return middleware(policy, proxies)
 }
 

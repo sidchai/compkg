@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/cloudwego/hertz/pkg/app"
@@ -24,6 +25,44 @@ type tlsPeer struct{ testPeer }
 func (p tlsPeer) Handshake() error { return nil }
 func (p tlsPeer) ConnectionState() tls.ConnectionState {
 	return tls.ConnectionState{HandshakeComplete: true}
+}
+
+// TestIPAccessExpiryConfig 缺省截止时间可以启动，非空非法时间或错误类型不能变成长期授权。
+func TestIPAccessExpiryConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		value   any
+		wantErr bool
+	}{
+		{"省略", nil, false},
+		{"空串", "", false},
+		{"北京时间", "2099-01-01 08:00:00", false},
+		{"格式错误", "2099-01-01", true},
+		{"数组", []string{"2099-01-01"}, true},
+		{"对象", map[string]any{"year": 2099}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			viper.Set("security.allowIpAccess", true)
+			viper.Set("security.allowedIpHosts", []string{"192.0.2.11"})
+			if tc.value != nil {
+				viper.Set("security.ipAccessExpiresAt", tc.value)
+			}
+			defer func() {
+				failure := recover()
+				msg, _ := failure.(error)
+				reason, _ := failure.(string)
+				if msg != nil {
+					reason = msg.Error()
+				}
+				if (failure != nil) != tc.wantErr || (failure != nil && !strings.Contains(reason, "ipAccessExpiresAt")) {
+					t.Fatalf("截止时间配置校验异常 %v", failure)
+				}
+			}()
+			MustMiddleware()
+		})
+	}
 }
 
 // 同时覆盖直连 TLS、可信末跳以及缺失或多值的协议和来源。

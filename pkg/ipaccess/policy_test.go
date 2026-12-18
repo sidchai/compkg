@@ -1,6 +1,7 @@
 package ipaccess
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -38,6 +39,86 @@ func TestIPAccessPolicy(t *testing.T) {
 	}
 }
 
+// TestIPAccessExpiryFormats 用 UTC 表示同一截止时刻，覆盖跨日、显式时区及到期边界。
+func TestIPAccessExpiryFormats(t *testing.T) {
+	const host = "192.0.2.1"
+	end := time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		value string
+		want  time.Time
+	}{
+		{"2027-01-01 00:00:00", end},
+		{"  2027-01-01 00:00:00  ", end},
+		{"2027-01-01T00:00:00+08:00", end},
+		{"2026-12-31T16:00:00Z", end},
+		{"2026-12-31T11:00:00-05:00", end},
+		{"2026-12-31T16:00:00.125Z", end.Add(125 * time.Millisecond)},
+		{"2028-02-29 18:09:05", time.Date(2028, 2, 29, 10, 9, 5, 0, time.UTC)},
+		{"0001-01-01T00:00:00Z", time.Time{}},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			p, err := New(true, []string{host}, tc.value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !p.HasExpiry() || !p.until.Equal(tc.want) {
+				t.Fatalf("截止时刻 %v，预期 %v", p.until, tc.want)
+			}
+			for _, delta := range []time.Duration{-time.Nanosecond, 0, time.Nanosecond} {
+				now := tc.want.Add(delta)
+				if _, ok := p.Authorize(host, true, now); ok != (delta < 0) {
+					t.Errorf("距截止时刻 %v，IP 放行=%t", delta, ok)
+				}
+				if _, ok := p.Authorize("portal.example", true, now); !ok {
+					t.Error("截止时间不应影响域名入口")
+				}
+			}
+		})
+	}
+}
+
+// TestIPAccessNoExpiry 留空时仅取消到期限制，名单、端口和 HTTPS 要求仍生效。
+func TestIPAccessNoExpiry(t *testing.T) {
+	const host = "192.0.2.1:9443"
+	future := time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+	for _, value := range []string{"", "   "} {
+		p, err := New(true, []string{host}, value)
+		if err != nil || p.HasExpiry() || !p.Active(future) {
+			t.Fatalf("空截止时间应长期有效，err=%v", err)
+		}
+		if got, ok := p.Authorize(host, true, future); !ok || got != host {
+			t.Fatal("长期有效的已登记 HTTPS 入口被拒绝")
+		}
+		if _, ok := p.Authorize(host, false, future); ok {
+			t.Fatal("长期有效不能放行明文请求")
+		}
+		for _, target := range []string{"192.0.2.1", "192.0.2.2:9443"} {
+			if _, ok := p.Authorize(target, true, future); ok {
+				t.Fatalf("未登记目标 %s 被放行", target)
+			}
+		}
+	}
+	if _, err := New(true, []string{host, "*"}, ""); err == nil {
+		t.Fatal("留空截止时间仍须校验完整名单")
+	}
+}
+
+// TestIPAccessInvalidExpiry 非空的错误格式必须报错，不能退化为长期有效。
+func TestIPAccessInvalidExpiry(t *testing.T) {
+	for _, value := range []string{
+		"2030-01-01", "2030-01-01 08:00", "2030-01-01 8:00:00", "2030-01-01 08:00:00.9",
+		"2030-01-01T08:00:00", "2030-01-01 08:00:00+08:00", "2030-02-29 00:00:00", "2030-01-01 24:00:00",
+	} {
+		p, err := New(true, []string{"192.0.2.1"}, value)
+		if err == nil || !strings.Contains(err.Error(), "YYYY-MM-DD HH:mm:ss") || !strings.Contains(err.Error(), "RFC3339") {
+			t.Errorf("错误格式 %q 应提示两种可用写法", value)
+		}
+		if p.Active(time.Time{}) {
+			t.Error("配置异常时不应放行 IP")
+		}
+	}
+}
+
 func TestIPAccessFailClosed(t *testing.T) {
 	const expiry = "2030-01-01T08:00:00+08:00"
 	now := time.Date(2029, 12, 31, 23, 0, 0, 0, time.UTC)
@@ -46,7 +127,9 @@ func TestIPAccessFailClosed(t *testing.T) {
 		hosts []string
 		until string
 	}{
-		{false, []string{"192.0.2.1"}, expiry}, {true, nil, expiry}, {true, []string{"192.0.2.1"}, ""},
+		{false, []string{"192.0.2.1"}, expiry}, {true, nil, expiry},
+		{false, []string{"192.0.2.1"}, "invalid"}, {true, nil, "invalid"},
+		{false, []string{"192.0.2.1"}, ""}, {true, nil, ""},
 	} {
 		p, err := New(tc.on, tc.hosts, tc.until)
 		if err != nil {
@@ -63,8 +146,5 @@ func TestIPAccessFailClosed(t *testing.T) {
 		if _, err := New(true, []string{host}, expiry); err == nil {
 			t.Errorf("错误名单未被拒绝 %q", host)
 		}
-	}
-	if _, err := New(true, []string{"192.0.2.1"}, "2030-01-01"); err == nil {
-		t.Fatal("无时区截止时间")
 	}
 }
