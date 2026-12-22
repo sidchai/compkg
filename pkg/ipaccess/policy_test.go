@@ -1,16 +1,50 @@
 package ipaccess
 
 import (
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
 )
 
-// 同一入口显式写 443 与默认端口等价，非标准端口不能串用。
+var testClient = netip.MustParseAddr("198.51.100.24")
+
+// TestClientIPAccess 同一目标只放行名单内客户，切换域名后不附加出口校验。
+func TestClientIPAccess(t *testing.T) {
+	p, err := New(true, []string{testClient.String(), "2001:db8::7"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		host, client string
+		https, allow bool
+	}{
+		{"192.0.2.1:8443", testClient.String(), true, true},
+		{"192.0.2.1", "2001:db8::7", true, true},
+		{"[2001:db8::8]", "::ffff:198.51.100.24", true, true},
+		{"192.0.2.1:8443", "203.0.113.11", true, false},
+		{"198.51.100.24", "203.0.113.11", true, false},
+		{"192.0.2.1", testClient.String(), false, false},
+		{"portal.example.test", "203.0.113.11", true, true},
+		{"192.0.2.1", "", true, false},
+	} {
+		source, _ := netip.ParseAddr(tc.client)
+		if _, ok := p.Authorize(tc.host, source, tc.https, time.Now()); ok != tc.allow {
+			t.Errorf("目标 %q 来源 %q 放行=%t", tc.host, tc.client, ok)
+		}
+	}
+	for _, bad := range []string{"", "*", "192.0.2.40:8443", "203.0.113.0/24", "0.0.0.0", "::", "224.0.0.1", "ff02::1", "fe80::1%en0", "a.example.test"} {
+		if _, err := New(true, []string{testClient.String(), bad}, ""); err == nil || !strings.Contains(err.Error(), "allowedIpHosts") {
+			t.Errorf("非法客户出口未被拒绝 %q", bad)
+		}
+	}
+}
+
+// TestIPAccessPolicy 媒体同时验证来源和目标。显式 443 与默认端口等价，非标准端口不能串用。
 func TestIPAccessPolicy(t *testing.T) {
 	end := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
 	now := end.Add(-time.Second)
-	p, err := New(true, []string{"192.0.2.1", "192.0.2.2:8443", "[2001:db8::1]:443", "[2001:db8::2]:8443"}, end.Format(time.RFC3339))
+	p, err := NewMedia(true, []string{testClient.String()}, []string{"192.0.2.1", "192.0.2.2:8443", "[2001:db8::1]:443", "[2001:db8::2]:8443"}, end.Format(time.RFC3339))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -19,21 +53,21 @@ func TestIPAccessPolicy(t *testing.T) {
 		{"192.0.2.1", "192.0.2.1"}, {"192.0.2.1:443", "192.0.2.1"}, {"192.0.2.2:8443", "192.0.2.2:8443"},
 		{"[2001:db8::1]", "[2001:db8::1]"}, {"[2001:db8:0::2]:8443", "[2001:db8::2]:8443"},
 	} {
-		got, ok := p.Authorize(tc.host, true, now)
+		got, ok := p.Authorize(tc.host, testClient, true, now)
 		if !ok || got != tc.want {
 			t.Errorf("解析 %s 得到 %q, %t", tc.host, got, ok)
 		}
 		if tc.want != "" {
-			if _, ok := p.Authorize(tc.host, false, now); ok {
+			if _, ok := p.Authorize(tc.host, testClient, false, now); ok {
 				t.Error("明文 IP 获准")
 			}
-			if _, ok := p.Authorize(tc.host, true, end); ok {
+			if _, ok := p.Authorize(tc.host, testClient, true, end); ok {
 				t.Error("到期仍可访问")
 			}
 		}
 	}
 	for _, host := range []string{"", "192.0.2.2", "192.0.2.1:8443", "203.0.113.9", "192.0.2.1.", "127.1", "0x7f000001", "0177.0.0.1", "2130706433", "example.test:", "example.test:0", "example.test:65536", "[192.0.2.1]:443", "[::ffff:192.0.2.1]", "2001:db8::1", "[fe80::1%eth0]", "host,other", "x/path", "x@example.test", " a", "a..b", "-abc", "*.test"} {
-		if _, ok := p.Authorize(host, true, now); ok {
+		if _, ok := p.Authorize(host, testClient, true, now); ok {
 			t.Errorf("不应放行 %q", host)
 		}
 	}
@@ -57,7 +91,7 @@ func TestIPAccessExpiryFormats(t *testing.T) {
 		{"0001-01-01T00:00:00Z", time.Time{}},
 	} {
 		t.Run(tc.value, func(t *testing.T) {
-			p, err := New(true, []string{host}, tc.value)
+			p, err := New(true, []string{testClient.String()}, tc.value)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -66,10 +100,10 @@ func TestIPAccessExpiryFormats(t *testing.T) {
 			}
 			for _, delta := range []time.Duration{-time.Nanosecond, 0, time.Nanosecond} {
 				now := tc.want.Add(delta)
-				if _, ok := p.Authorize(host, true, now); ok != (delta < 0) {
+				if _, ok := p.Authorize(host, testClient, true, now); ok != (delta < 0) {
 					t.Errorf("距截止时刻 %v，IP 放行=%t", delta, ok)
 				}
-				if _, ok := p.Authorize("portal.example", true, now); !ok {
+				if _, ok := p.Authorize("portal.example", testClient, true, now); !ok {
 					t.Error("截止时间不应影响域名入口")
 				}
 			}
@@ -82,23 +116,23 @@ func TestIPAccessNoExpiry(t *testing.T) {
 	const host = "192.0.2.1:9443"
 	future := time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
 	for _, value := range []string{"", "   "} {
-		p, err := New(true, []string{host}, value)
+		p, err := NewMedia(true, []string{testClient.String()}, []string{host}, value)
 		if err != nil || p.HasExpiry() || !p.Active(future) {
 			t.Fatalf("空截止时间应长期有效，err=%v", err)
 		}
-		if got, ok := p.Authorize(host, true, future); !ok || got != host {
+		if got, ok := p.Authorize(host, testClient, true, future); !ok || got != host {
 			t.Fatal("长期有效的已登记 HTTPS 入口被拒绝")
 		}
-		if _, ok := p.Authorize(host, false, future); ok {
+		if _, ok := p.Authorize(host, testClient, false, future); ok {
 			t.Fatal("长期有效不能放行明文请求")
 		}
 		for _, target := range []string{"192.0.2.1", "192.0.2.2:9443"} {
-			if _, ok := p.Authorize(target, true, future); ok {
+			if _, ok := p.Authorize(target, testClient, true, future); ok {
 				t.Fatalf("未登记目标 %s 被放行", target)
 			}
 		}
 	}
-	if _, err := New(true, []string{host, "*"}, ""); err == nil {
+	if _, err := NewMedia(true, []string{testClient.String()}, []string{host, "*"}, ""); err == nil {
 		t.Fatal("留空截止时间仍须校验完整名单")
 	}
 }
@@ -135,15 +169,25 @@ func TestIPAccessFailClosed(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, ok := p.Authorize("192.0.2.1", true, now); ok {
+		if _, ok := p.Authorize("192.0.2.1", testClient, true, now); ok {
 			t.Fatal("授权条件不完整")
 		}
-		if _, ok := p.Authorize("portal.example", false, now); !ok {
+		if _, ok := p.Authorize("portal.example", testClient, false, now); !ok {
 			t.Fatal("域名必须继续走原有协议检查")
 		}
 	}
+	media, err := NewMedia(true, []string{testClient.String()}, nil, "")
+	if err != nil || media.Active(now) {
+		t.Fatal("空媒体地址名单不能生效")
+	}
+	if _, ok := media.Authorize("192.0.2.1", testClient, true, now); ok {
+		t.Fatal("空媒体地址名单放行 IP")
+	}
+	if _, ok := media.Authorize("media.example.test", testClient, true, now); !ok {
+		t.Fatal("空媒体地址名单影响域名")
+	}
 	for _, host := range []string{"0.0.0.0", "*", "[::]", "example.test", "192.0.2.1/24", "https://192.0.2.1", "192.0.2.1:0", "[2001:db8::1]:65536"} {
-		if _, err := New(true, []string{host}, expiry); err == nil {
+		if _, err := NewMedia(true, []string{testClient.String()}, []string{host}, expiry); err == nil {
 			t.Errorf("错误名单未被拒绝 %q", host)
 		}
 	}

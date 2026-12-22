@@ -1,4 +1,4 @@
-// Package ipaccess 控制客户使用的目标地址。来源可信性和业务权限由调用方独立校验。
+// Package ipaccess 仅在通过 IP 访问时检查客户出口地址。目标站点由网关限定，媒体还须核对链接基址。
 package ipaccess
 
 import (
@@ -13,16 +13,24 @@ import (
 
 // Policy 为启动时编译的只读策略。零值允许域名，拒绝所有 IP 入口。
 type Policy struct {
-	hosts map[netip.AddrPort]string
-	until *time.Time // nil 表示不设截止时间，显式配置的零时刻仍按已到期处理。
+	clients    map[netip.Addr]struct{}
+	mediaHosts map[netip.AddrPort]string // 仅媒体服务设置，空名单不允许 IP 播放或下载。
+	until      *time.Time                // nil 表示不设截止时间，显式配置的零时刻仍按已到期处理。
 }
 
-// New 先核对开关和目标名单，再选择是否限制有效期。即使长期有效，也必须校验每个 IP 和端口。
-func New(enabled bool, hosts []string, expiresAt string) (Policy, error) {
-	if !enabled || len(hosts) == 0 {
+// New 按客户出口 IP 精确匹配，不把端口、网段、目标 Host 或代理本身当作客户授权。
+func New(enabled bool, clients []string, expiresAt string) (Policy, error) {
+	if !enabled || len(clients) == 0 {
 		return Policy{}, nil
 	}
-	p := Policy{hosts: make(map[netip.AddrPort]string, len(hosts))}
+	p := Policy{clients: make(map[netip.Addr]struct{}, len(clients))}
+	for i, raw := range clients {
+		addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err != nil || addr.Zone() != "" || addr.Unmap().IsUnspecified() || addr.Unmap().IsMulticast() {
+			return Policy{}, fmt.Errorf("security.allowedIpHosts 第 %d 项须为单个客户出口 IP，不带端口或网段", i+1)
+		}
+		p.clients[addr.Unmap()] = struct{}{}
+	}
 	if value := strings.TrimSpace(expiresAt); value != "" {
 		until, err := parseExpiresAt(value)
 		if err != nil {
@@ -30,17 +38,27 @@ func New(enabled bool, hosts []string, expiresAt string) (Policy, error) {
 		}
 		p.until = &until
 	}
+	return p, nil
+}
+
+// NewMedia 在客户来源策略上叠加独立的媒体目标校验，避免将任意请求地址写进播放链接。
+func NewMedia(enabled bool, clients, hosts []string, expiresAt string) (Policy, error) {
+	p, err := New(enabled, clients, expiresAt)
+	if err != nil || !enabled {
+		return p, err
+	}
+	p.mediaHosts = make(map[netip.AddrPort]string, len(hosts))
 	for i, host := range hosts {
 		target, valid := parseAuthority(strings.TrimSpace(host))
 		if !valid || !target.IsValid() {
-			return Policy{}, fmt.Errorf("security.allowedIpHosts 第 %d 项须为目标 IP 或 IP:端口，IPv6 使用方括号", i+1)
+			return Policy{}, fmt.Errorf("security.allowedMediaIpHosts 第 %d 项须为目标 IP 或 IP:端口，IPv6 使用方括号", i+1)
 		}
 		// 媒体链接只使用配置生成的标准地址，不能回显请求中的原始 Host。
 		canonical := target.String()
 		if target.Port() == 443 {
 			canonical = strings.TrimSuffix(canonical, ":443")
 		}
-		p.hosts[target] = canonical
+		p.mediaHosts[target] = canonical
 	}
 	return p, nil
 }
@@ -67,12 +85,13 @@ func (p Policy) HasExpiry() bool {
 
 // Active 没有获批入口时始终拒绝。设置期限后每次请求核对时间，截止时刻起拒绝新请求。
 func (p Policy) Active(now time.Time) bool {
-	return len(p.hosts) > 0 && (p.until == nil || now.Before(*p.until))
+	return len(p.clients) > 0 && (p.mediaHosts == nil || len(p.mediaHosts) > 0) &&
+		(p.until == nil || now.Before(*p.until))
 }
 
-// Authorize 返回获批的 IP 地址和入口判定。域名返回空地址，继续使用原有域名与鉴权策略。
-// https 必须来自实际 TLS 连接或可信末跳，不能直接使用请求头推断。
-func (p Policy) Authorize(host string, https bool, now time.Time) (string, bool) {
+// Authorize 用 Host 区分域名和 IP 入口，名单只匹配已核实的客户地址。域名继续原有鉴权。
+// client 和 https 必须来自同一条直连 TLS 连接或可信末跳，不能直接取自客户声明的头。
+func (p Policy) Authorize(host string, client netip.Addr, https bool, now time.Time) (string, bool) {
 	target, valid := parseAuthority(host)
 	if !valid {
 		return "", false
@@ -83,8 +102,15 @@ func (p Policy) Authorize(host string, https bool, now time.Time) (string, bool)
 	if !https || !p.Active(now) {
 		return "", false
 	}
-	authority, ok := p.hosts[target]
-	return authority, ok
+	if _, allowed := p.clients[client.Unmap()]; !allowed {
+		return "", false
+	}
+	if p.mediaHosts != nil {
+		authority, ok := p.mediaHosts[target]
+		return authority, ok
+	}
+	// 非媒体入口由网关校验目标。返回非空地址仅用于区分已通过的 IP 请求与域名请求。
+	return target.String(), true
 }
 
 // parseAuthority 按 HTTP Host 语法拆分端口。域名用零值表示，错误格式不可回退为域名。

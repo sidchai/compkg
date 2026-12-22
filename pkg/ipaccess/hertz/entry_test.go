@@ -60,7 +60,7 @@ func TestIPAccessExpiryConfig(t *testing.T) {
 					t.Fatalf("截止时间配置校验异常 %v", failure)
 				}
 			}()
-			MustMiddleware()
+			MustOpenMiddleware()
 		})
 	}
 }
@@ -70,11 +70,12 @@ func TestIPAccessVerifiedTransport(t *testing.T) {
 	viper.Reset()
 	t.Cleanup(viper.Reset)
 	viper.Set("security.allowIpAccess", true)
-	viper.Set("security.allowedIpHosts", []string{"192.0.2.11:9443"})
+	viper.Set("security.allowedIpHosts", []string{"198.51.100.88", "203.0.113.8"})
+	viper.Set("security.allowedMediaIpHosts", []string{"192.0.2.11:9443"})
 	viper.Set("security.ipAccessExpiresAt", "2099-01-01T00:00:00Z")
 	viper.Set("security.trustedProxies", []string{"192.0.2.4/30"})
 	h := server.New()
-	h.POST("/client", MustMiddleware(), func(ctx context.Context, c *app.RequestContext) {
+	h.POST("/client", MustMediaMiddleware(), func(ctx context.Context, c *app.RequestContext) {
 		c.String(200, ApprovedHost(c))
 	})
 	for _, tc := range []struct {
@@ -84,6 +85,9 @@ func TestIPAccessVerifiedTransport(t *testing.T) {
 		status       int
 	}{
 		{"direct TLS", false, true, nil, nil, 200},
+		{"direct TLS ignores forwarded IP", false, true, []string{"203.0.113.99"}, []string{"https"}, 200},
+		{"trusted unknown client", true, false, []string{"203.0.113.99"}, []string{"https"}, 403},
+		{"client equals target", true, false, []string{"192.0.2.11"}, []string{"https"}, 403},
 		{"untrusted", false, false, []string{"203.0.113.8"}, []string{"https"}, 403},
 		{"trusted", true, false, []string{"203.0.113.8"}, []string{"https"}, 200},
 		{"missing real IP", true, false, nil, []string{"https"}, 403},
@@ -107,6 +111,7 @@ func TestIPAccessVerifiedTransport(t *testing.T) {
 			c.Request.Header.SetMethod("POST")
 			c.Request.Header.SetHost("192.0.2.11:9443")
 			c.Request.Header.Set("X-Forwarded-Host", "unrelated.example")
+			c.Request.Header.Set("X-Forwarded-For", "203.0.113.8")
 			for _, v := range tc.real {
 				c.Request.Header.Add("X-Real-IP", v)
 			}
@@ -128,6 +133,39 @@ func TestIPAccessVerifiedTransport(t *testing.T) {
 	for _, value := range []string{"*", "0.0.0.0/0", "::/0", "0.0.0.0", "proxy.example.test"} {
 		if _, err := parseProxies([]string{value}); err == nil {
 			t.Errorf("不能信任 %s", value)
+		}
+	}
+}
+
+// TestIPAccessDirectPeer 未获准的直连 TLS 客户不能凭转发头获得其他客户的授权。
+func TestIPAccessDirectPeer(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	viper.Set("security.allowIpAccess", true)
+	viper.Set("security.allowedIpHosts", []string{"203.0.113.8"})
+	h := server.New()
+	h.GET("/client", MustOpenMiddleware(), func(ctx context.Context, c *app.RequestContext) {
+		if ApprovedHost(c) != "" {
+			t.Error("普通入口不应设置媒体目标")
+		}
+		c.Status(204)
+	})
+	for _, tc := range []struct {
+		peer   string
+		status int
+	}{
+		{"203.0.113.8", 204}, {"198.51.100.77", 403},
+	} {
+		c := h.Engine.NewContext()
+		c.SetConn(tlsPeer{testPeer{mock.NewConn(""), tc.peer}})
+		c.Request.SetRequestURI("/client")
+		c.Request.Header.SetMethod("GET")
+		c.Request.Header.SetHost("192.0.2.11")
+		c.Request.Header.Set("X-Real-IP", "203.0.113.8")
+		c.Request.Header.Set("X-Forwarded-Proto", "https")
+		h.Engine.ServeHTTP(context.Background(), c)
+		if c.Response.StatusCode() != tc.status {
+			t.Errorf("直连客户 %s HTTP %d", tc.peer, c.Response.StatusCode())
 		}
 	}
 }
