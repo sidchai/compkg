@@ -71,16 +71,23 @@ func TestProbeBoundary(t *testing.T) {
 			}
 		})
 	}
-	// 同一入口的业务路由不能继承本机和外部 HTTP 探活例外。
-	for _, tc := range []struct{ peer, host string }{{local, local}, {client, target}} {
+	// 业务路由不继承本机探活例外。已登记客户的 HTTP IP 业务进入原有处理，名单外仍拒绝。
+	for _, tc := range []struct {
+		peer, host string
+		want       int
+	}{
+		{local, local, 403},
+		{client, target, 204},
+		{"203.0.113.9", target, 403},
+	} {
 		c := h.Engine.NewContext()
 		c.SetConn(testPeer{mock.NewConn(""), tc.peer})
 		c.Request.SetRequestURI("/business")
 		c.Request.Header.SetMethod("GET")
 		c.Request.Header.SetHost(tc.host)
 		h.Engine.ServeHTTP(context.Background(), c)
-		if c.Response.StatusCode() != 403 {
-			t.Fatal("探活例外影响业务路由")
+		if c.Response.StatusCode() != tc.want {
+			t.Fatalf("业务入口 %s -> %s HTTP %d，预期 %d", tc.peer, tc.host, c.Response.StatusCode(), tc.want)
 		}
 	}
 }

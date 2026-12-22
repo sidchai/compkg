@@ -28,7 +28,7 @@ func ForwardedScheme(values [][]byte) Scheme {
 	return SchemeUnknown
 }
 
-// AllowsProbe 仅用于返回固定状态的公开探活。两种协议都执行出口校验，不授予业务访问权限。
+// AllowsProbe 仅用于返回固定状态的公开探活。两种协议都执行出口校验。开放业务入口另由 AuthorizeOpen 判定。
 func (p Policy) AllowsProbe(host string, client netip.Addr, scheme Scheme, now time.Time) bool {
 	if scheme != SchemeHTTP {
 		_, ok := p.Authorize(host, client, scheme == SchemeHTTPS, now)

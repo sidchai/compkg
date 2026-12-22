@@ -24,7 +24,7 @@ func ApprovedHost(c *app.RequestContext) string {
 	return c.GetString(approvedHostKey)
 }
 
-// MustOpenMiddleware 为开放服务校验客户出口。与媒体入口分开注册，避免遗漏媒体目标校验。
+// MustOpenMiddleware 为开放服务校验客户出口。HTTP 和 HTTPS 均可进入，后续签名与票据校验不变。
 func MustOpenMiddleware() app.HandlerFunc {
 	return MustOpenRoutes().Customer
 }
@@ -93,14 +93,21 @@ func middleware(policy ipaccess.Policy, proxies []netip.Prefix, media bool) app.
 		if policy.Active(now) {
 			client, scheme = verifiedSource(c, proxies)
 		}
-		host, ok := policy.Authorize(string(c.Request.Header.Host()), client, scheme == ipaccess.SchemeHTTPS, now)
+		host := string(c.Request.Header.Host())
+		var ok bool
+		var approved string
+		if media {
+			approved, ok = policy.Authorize(host, client, scheme == ipaccess.SchemeHTTPS, now)
+		} else {
+			ok = policy.AuthorizeOpen(host, client, scheme, now)
+		}
 		if !ok {
 			c.Header("Cache-Control", "no-store")
 			c.AbortWithStatus(http.StatusForbidden)
 			return
 		}
-		if media && host != "" {
-			c.Set(approvedHostKey, host)
+		if media && approved != "" {
+			c.Set(approvedHostKey, approved)
 		}
 		c.Next(ctx)
 	}

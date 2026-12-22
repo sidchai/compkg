@@ -117,7 +117,7 @@ func (p Policy) Active(now time.Time) bool {
 }
 
 // Authorize 用 Host 区分域名和 IP 入口，名单只匹配已核实的客户地址。域名继续原有鉴权。
-// client 和 https 必须来自同一条直连 TLS 连接或可信末跳，不能直接取自客户声明的头。
+// 管理和媒体的 IP 业务仍要求 HTTPS。client 和 https 必须来自同一条直连 TLS 连接或可信末跳，不能直接取自客户声明的头。
 func (p Policy) Authorize(host string, client netip.Addr, https bool, now time.Time) (string, bool) {
 	target, valid := parseAuthority(host)
 	if !valid {
@@ -132,7 +132,30 @@ func (p Policy) Authorize(host string, client netip.Addr, https bool, now time.T
 	return p.authorizeIP(target, client, now)
 }
 
-// authorizeIP 统一核对客户出口、期限和媒体目标。业务调用仍由 Authorize 强制要求 HTTPS。
+// AuthorizeOpen 供开放服务取票和业务接口使用。域名继续原有鉴权。
+// IP 入口同时接受已核实的 HTTP 和 HTTPS，仍受开关、客户出口和截止时间约束。协议无法确认时拒绝 IP 请求。
+func (p Policy) AuthorizeOpen(host string, client netip.Addr, scheme Scheme, now time.Time) bool {
+	port := uint16(443)
+	switch scheme {
+	case SchemeHTTP:
+		port = 80
+	case SchemeHTTPS:
+	default:
+		target, valid := parseAuthority(host)
+		return valid && !target.IsValid()
+	}
+	target, valid := parseAuthorityPort(host, port)
+	if !valid {
+		return false
+	}
+	if !target.IsValid() {
+		return true
+	}
+	_, ok := p.authorizeIP(target, client, now)
+	return ok
+}
+
+// authorizeIP 统一核对客户出口、期限和媒体目标。开放服务由 AuthorizeOpen 同时接受 HTTP 和 HTTPS。
 func (p Policy) authorizeIP(target netip.AddrPort, client netip.Addr, now time.Time) (string, bool) {
 	if !p.Active(now) || !validClientIP(client) {
 		return "", false

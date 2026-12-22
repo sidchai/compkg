@@ -152,6 +152,45 @@ func TestIPAccessVerifiedTransport(t *testing.T) {
 	}
 }
 
+// TestOpenVerifiedTransport 开放入口同时接受可信末跳转发的 HTTP 和 HTTPS，缺失或多值协议仍拒绝。
+func TestOpenVerifiedTransport(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	viper.Set("security.allowIpAccess", true)
+	viper.Set("security.allowedIpHosts", []string{"203.0.113.8"})
+	viper.Set("security.ipAccessExpiresAt", "2099-01-01T00:00:00Z")
+	viper.Set("security.trustedProxies", []string{"192.0.2.5"})
+	h := server.New()
+	h.POST("/client", MustOpenMiddleware(), func(ctx context.Context, c *app.RequestContext) {
+		c.Status(204)
+	})
+	for _, tc := range []struct {
+		name, proto string
+		status      int
+	}{
+		{"https", "https", 204},
+		{"http", "http", 204},
+		{"missing", "", 403},
+		{"unknown", "ftp", 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := h.Engine.NewContext()
+			c.SetConn(testPeer{mock.NewConn(""), "192.0.2.5"})
+			c.Request.SetRequestURI("/client")
+			c.Request.Header.SetMethod("POST")
+			c.Request.Header.SetHost("192.0.2.11:8443")
+			c.Request.Header.Set("X-Real-IP", "203.0.113.8")
+			if tc.proto != "" {
+				c.Request.Header.Set("X-Forwarded-Proto", tc.proto)
+			}
+			h.Engine.ServeHTTP(context.Background(), c)
+			if c.Response.StatusCode() != tc.status {
+				t.Fatalf("HTTP %d，预期 %d", c.Response.StatusCode(), tc.status)
+			}
+		})
+	}
+}
+
 // TestIPAccessDirectPeer 未获准的直连 TLS 客户不能凭转发头获得其他客户的授权。
 func TestIPAccessDirectPeer(t *testing.T) {
 	viper.Reset()
@@ -181,6 +220,25 @@ func TestIPAccessDirectPeer(t *testing.T) {
 		h.Engine.ServeHTTP(context.Background(), c)
 		if c.Response.StatusCode() != tc.status {
 			t.Errorf("直连客户 %s HTTP %d", tc.peer, c.Response.StatusCode())
+		}
+	}
+	// 开放入口同时接受直连 HTTP。未登记客户和伪造转发头仍按 TCP 对端拒绝。
+	for _, tc := range []struct {
+		peer   string
+		status int
+	}{
+		{"203.0.113.8", 204}, {"198.51.100.77", 403},
+	} {
+		c := h.Engine.NewContext()
+		c.SetConn(testPeer{mock.NewConn(""), tc.peer})
+		c.Request.SetRequestURI("/client")
+		c.Request.Header.SetMethod("GET")
+		c.Request.Header.SetHost("192.0.2.11")
+		c.Request.Header.Set("X-Real-IP", "203.0.113.8")
+		c.Request.Header.Set("X-Forwarded-Proto", "http")
+		h.Engine.ServeHTTP(context.Background(), c)
+		if c.Response.StatusCode() != tc.status {
+			t.Errorf("直连 HTTP 客户 %s HTTP %d", tc.peer, c.Response.StatusCode())
 		}
 	}
 }

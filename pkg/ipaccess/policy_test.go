@@ -43,6 +43,45 @@ func TestProbeTransport(t *testing.T) {
 	}
 }
 
+// TestOpenIPTransport 开放入口同时放行已核实的 HTTP 和 HTTPS，名单、到期和未知协议仍拒绝。
+func TestOpenIPTransport(t *testing.T) {
+	until := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	before := until.Add(-time.Nanosecond)
+	p, err := New(true, []string{testClient.String()}, until.Format(time.RFC3339))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		host   string
+		client netip.Addr
+		scheme Scheme
+		now    time.Time
+		want   bool
+	}{
+		{"192.0.2.1:8443", testClient, SchemeHTTPS, before, true},
+		{"192.0.2.1:8443", testClient, SchemeHTTP, before, true},
+		{"192.0.2.1", testClient, SchemeHTTP, before, true},
+		{"192.0.2.1", testClient, SchemeHTTPS, before, true},
+		{"192.0.2.1:8443", netip.MustParseAddr("203.0.113.11"), SchemeHTTP, before, false},
+		{"192.0.2.1:8443", testClient, SchemeUnknown, before, false},
+		{"192.0.2.1:8443", testClient, SchemeHTTP, until, false},
+		{"192.0.2.1:8443", netip.Addr{}, SchemeHTTP, before, false},
+		{"portal.example.test", netip.Addr{}, SchemeUnknown, until, true},
+		{"portal.example.test", testClient, SchemeHTTP, before, true},
+	} {
+		if got := p.AuthorizeOpen(tc.host, tc.client, tc.scheme, tc.now); got != tc.want {
+			t.Errorf("目标 %s 协议 %d 放行=%t，预期 %t", tc.host, tc.scheme, got, tc.want)
+		}
+	}
+	if _, ok := p.Authorize("192.0.2.1:8443", testClient, false, before); ok {
+		t.Error("管理和媒体入口仍拒绝明文 IP")
+	}
+	closed, err := New(false, []string{testClient.String()}, "")
+	if err != nil || closed.AuthorizeOpen("192.0.2.1", testClient, SchemeHTTP, before) {
+		t.Fatal("关闭开关后开放 HTTP IP 不能放行")
+	}
+}
+
 // TestClientIPAccess 同一目标只放行名单内客户，切换域名后不附加出口校验。
 func TestClientIPAccess(t *testing.T) {
 	p, err := New(true, []string{testClient.String(), "2001:db8::7"}, "")
