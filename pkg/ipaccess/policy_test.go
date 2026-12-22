@@ -9,6 +9,40 @@ import (
 
 var testClient = netip.MustParseAddr("198.51.100.24")
 
+// TestProbeTransport 覆盖 HTTP 和 HTTPS 的默认端口、名单边界、到期点与无效协议。
+func TestProbeTransport(t *testing.T) {
+	until := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	before := until.Add(-time.Nanosecond)
+	p, err := NewMedia(true, []string{"*"}, []string{"192.0.2.10:80", "192.0.2.11", "[2001:db8::1]:8080"}, until.Format(time.RFC3339))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		host   string
+		scheme Scheme
+		want   bool
+	}{
+		{"192.0.2.10", SchemeHTTP, true},
+		{"192.0.2.10:80", SchemeHTTP, true},
+		{"192.0.2.10", SchemeHTTPS, false},
+		{"192.0.2.11", SchemeHTTPS, true},
+		{"192.0.2.11", SchemeHTTP, false},
+		{"192.0.2.11:0", SchemeHTTP, false},
+		{"192.0.2.11", SchemeUnknown, false},
+		{"[2001:db8::1]:8080", SchemeHTTP, true},
+	} {
+		if got := p.AllowsProbe(tc.host, testClient, tc.scheme, before); got != tc.want {
+			t.Errorf("目标 %s 协议 %d，探活放行 %t", tc.host, tc.scheme, got)
+		}
+		if p.AllowsProbe(tc.host, testClient, tc.scheme, until) || p.AllowsProbe(tc.host, netip.Addr{}, tc.scheme, before) {
+			t.Error("到期或来源未知的 IP 探活不能放行")
+		}
+	}
+	if !p.AllowsProbe("media.example.test", netip.Addr{}, SchemeUnknown, until) {
+		t.Error("域名探活不受 IP 开关影响")
+	}
+}
+
 // TestClientIPAccess 同一目标只放行名单内客户，切换域名后不附加出口校验。
 func TestClientIPAccess(t *testing.T) {
 	p, err := New(true, []string{testClient.String(), "2001:db8::7"}, "")

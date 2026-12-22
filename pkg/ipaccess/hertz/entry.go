@@ -2,7 +2,6 @@
 package hertz
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"log"
@@ -27,16 +26,28 @@ func ApprovedHost(c *app.RequestContext) string {
 
 // MustOpenMiddleware 为开放服务校验客户出口。与媒体入口分开注册，避免遗漏媒体目标校验。
 func MustOpenMiddleware() app.HandlerFunc {
-	return mustMiddleware(false)
+	return MustOpenRoutes().Customer
 }
 
 // MustMediaMiddleware 同时校验媒体对外地址，缺少任一名单时仅域名可用。
 func MustMediaMiddleware() app.HandlerFunc {
-	return mustMiddleware(true)
+	return MustMediaRoutes().Customer
 }
 
-// mustMiddleware 在注册路由时解析配置，日志只保留开关和数量。
-func mustMiddleware(media bool) app.HandlerFunc {
+// Routes 共用同一份出口配置，业务和公开探活在注册时分别绑定，不能由请求头选择。
+type Routes struct {
+	Customer app.HandlerFunc
+	Probe    app.HandlerFunc
+}
+
+// MustOpenRoutes 一次性加载开放服务的客户和探活策略。
+func MustOpenRoutes() Routes { return mustRoutes(false) }
+
+// MustMediaRoutes 让媒体探活也使用已批准的媒体目标和端口。
+func MustMediaRoutes() Routes { return mustRoutes(true) }
+
+// mustRoutes 在注册路由时解析配置，日志只保留开关和数量。
+func mustRoutes(media bool) Routes {
 	v := viper.GetViper()
 	enabled := v.GetBool("security.allowIpAccess")
 	// Viper 会将字符串拆成列表，通配符须与管理端一样显式写成 YAML 数组。
@@ -67,7 +78,10 @@ func mustMiddleware(media bool) app.HandlerFunc {
 		panic(err)
 	}
 	log.Printf("客户入口 allowIpAccess=%t 生效=%t 设置截止时间=%t 客户出口=%s 媒体目标数量=%d 可信代理数量=%d", enabled, policy.Active(time.Now()), policy.HasExpiry(), policy.ClientScope(), len(targets), len(proxies))
-	return middleware(policy, proxies, media)
+	return Routes{
+		Customer: middleware(policy, proxies, media),
+		Probe:    Probe(externalProbe(policy, proxies)),
+	}
 }
 
 // middleware 只决定入口是否可用，后续签名、JWT、企业范围和播放校验仍由原路由完成。
@@ -75,11 +89,11 @@ func middleware(policy ipaccess.Policy, proxies []netip.Prefix, media bool) app.
 	return func(ctx context.Context, c *app.RequestContext) {
 		now := time.Now()
 		var client netip.Addr
-		var https bool
+		var scheme ipaccess.Scheme
 		if policy.Active(now) {
-			client, https = verifiedSource(c, proxies)
+			client, scheme = verifiedSource(c, proxies)
 		}
-		host, ok := policy.Authorize(string(c.Request.Header.Host()), client, https, now)
+		host, ok := policy.Authorize(string(c.Request.Header.Host()), client, scheme == ipaccess.SchemeHTTPS, now)
 		if !ok {
 			c.Header("Cache-Control", "no-store")
 			c.AbortWithStatus(http.StatusForbidden)
@@ -93,10 +107,10 @@ func middleware(policy ipaccess.Policy, proxies []netip.Prefix, media bool) app.
 }
 
 // verifiedSource 直连只认 TCP 对端。仅可信末跳可覆盖客户地址和协议，缺失或多值均拒绝。
-func verifiedSource(c *app.RequestContext, proxies []netip.Prefix) (netip.Addr, bool) {
+func verifiedSource(c *app.RequestContext, proxies []netip.Prefix) (netip.Addr, ipaccess.Scheme) {
 	peer, ok := c.RemoteAddr().(*net.TCPAddr)
 	if !ok || peer == nil {
-		return netip.Addr{}, false
+		return netip.Addr{}, ipaccess.SchemeUnknown
 	}
 	addr := peer.AddrPort().Addr().Unmap()
 	for _, p := range proxies {
@@ -105,17 +119,21 @@ func verifiedSource(c *app.RequestContext, proxies []netip.Prefix) (netip.Addr, 
 		}
 		real := c.Request.Header.PeekAll("X-Real-IP")
 		if len(real) != 1 {
-			return netip.Addr{}, false
+			return netip.Addr{}, ipaccess.SchemeUnknown
 		}
 		client, err := netip.ParseAddr(strings.TrimSpace(string(real[0])))
 		if err != nil || client.Zone() != "" || client.Unmap().IsUnspecified() || client.Unmap().IsMulticast() {
-			return netip.Addr{}, false
+			return netip.Addr{}, ipaccess.SchemeUnknown
 		}
-		proto := c.Request.Header.PeekAll("X-Forwarded-Proto")
-		return client.Unmap(), len(proto) == 1 && bytes.EqualFold(bytes.TrimSpace(proto[0]), []byte("https"))
+		return client.Unmap(), ipaccess.ForwardedScheme(c.Request.Header.PeekAll("X-Forwarded-Proto"))
 	}
-	conn, tls := c.GetConn().(network.ConnTLSer)
-	return addr, tls && conn.ConnectionState().HandshakeComplete
+	if conn, tls := c.GetConn().(network.ConnTLSer); tls {
+		if !conn.ConnectionState().HandshakeComplete {
+			return netip.Addr{}, ipaccess.SchemeUnknown
+		}
+		return addr, ipaccess.SchemeHTTPS
+	}
+	return addr, ipaccess.SchemeHTTP
 }
 
 // parseProxies 代理名单独立配置，客户出口名单不能授予代理权限。

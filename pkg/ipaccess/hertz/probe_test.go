@@ -19,10 +19,10 @@ func TestProbeBoundary(t *testing.T) {
 	viper.Set("security.allowedIpHosts", []string{client})
 	viper.Set("security.trustedProxies", []string{local, "::1"})
 	h := server.New()
-	entry := MustOpenMiddleware()
+	entries := MustOpenRoutes()
 	ok := func(_ context.Context, c *app.RequestContext) { c.Status(204) }
-	h.GET("/ping", Probe(entry), ok)
-	h.GET("/business", entry, ok)
+	h.GET("/ping", entries.Probe, ok)
+	h.GET("/business", entries.Customer, ok)
 	for _, tc := range []struct {
 		name, peer, host string
 		tls              bool
@@ -42,7 +42,12 @@ func TestProbeBoundary(t *testing.T) {
 		{"同机代理已登记", local, target, false, []string{"X-Real-IP", client, "X-Forwarded-Proto", "https"}, 204},
 		{"同机代理未登记", local, target, false, []string{"X-Real-IP", "203.0.113.9", "X-Forwarded-Proto", "https"}, 403},
 		{"同机代理重复地址", local, target, false, []string{"X-Real-IP", client, "X-Real-IP", client, "X-Forwarded-Proto", "https"}, 403},
-		{"公网明文", client, target, false, nil, 403},
+		{"同机转发 HTTP", local, target, false, []string{"X-Real-IP", client, "X-Forwarded-Proto", "http"}, 204},
+		{"可信代理缺少协议", local, target, false, []string{"X-Real-IP", client}, 403},
+		{"可信代理多协议", local, target, false, []string{"X-Real-IP", client, "X-Forwarded-Proto", "http", "X-Forwarded-Proto", "https"}, 403},
+		{"可信代理未知协议", local, target, false, []string{"X-Real-IP", client, "X-Forwarded-Proto", "ftp"}, 403},
+		{"已登记 HTTP 直连", client, target, false, nil, 204},
+		{"名单外 HTTP 直连", "203.0.113.9", target, false, []string{"X-Real-IP", client, "X-Forwarded-Proto", "http"}, 403},
 		{"公网直连 TLS", client, target, true, nil, 204},
 		{"未登记直连 TLS", "203.0.113.9", target, true, []string{"X-Real-IP", client}, 403},
 	} {
@@ -66,14 +71,16 @@ func TestProbeBoundary(t *testing.T) {
 			}
 		})
 	}
-	// 同一入口的业务路由不能继承探活例外。
-	c := h.Engine.NewContext()
-	c.SetConn(testPeer{mock.NewConn(""), local})
-	c.Request.SetRequestURI("/business")
-	c.Request.Header.SetMethod("GET")
-	c.Request.Header.SetHost(local)
-	h.Engine.ServeHTTP(context.Background(), c)
-	if c.Response.StatusCode() != 403 {
-		t.Fatal("本机探活例外影响业务路由")
+	// 同一入口的业务路由不能继承本机和外部 HTTP 探活例外。
+	for _, tc := range []struct{ peer, host string }{{local, local}, {client, target}} {
+		c := h.Engine.NewContext()
+		c.SetConn(testPeer{mock.NewConn(""), tc.peer})
+		c.Request.SetRequestURI("/business")
+		c.Request.Header.SetMethod("GET")
+		c.Request.Header.SetHost(tc.host)
+		h.Engine.ServeHTTP(context.Background(), c)
+		if c.Response.StatusCode() != 403 {
+			t.Fatal("探活例外影响业务路由")
+		}
 	}
 }

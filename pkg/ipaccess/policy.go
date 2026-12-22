@@ -126,7 +126,15 @@ func (p Policy) Authorize(host string, client netip.Addr, https bool, now time.T
 	if !target.IsValid() {
 		return "", true
 	}
-	if !https || !p.Active(now) || !validClientIP(client) {
+	if !https {
+		return "", false
+	}
+	return p.authorizeIP(target, client, now)
+}
+
+// authorizeIP 统一核对客户出口、期限和媒体目标。业务调用仍由 Authorize 强制要求 HTTPS。
+func (p Policy) authorizeIP(target netip.AddrPort, client netip.Addr, now time.Time) (string, bool) {
+	if !p.Active(now) || !validClientIP(client) {
 		return "", false
 	}
 	// 所有出口模式仅省略客户名单匹配，后续媒体目标和业务权限照常校验。
@@ -143,8 +151,13 @@ func (p Policy) Authorize(host string, client netip.Addr, https bool, now time.T
 
 // parseAuthority 按 HTTP Host 语法拆分端口。域名用零值表示，错误格式不可回退为域名。
 func parseAuthority(authority string) (netip.AddrPort, bool) {
+	return parseAuthorityPort(authority, 443)
+}
+
+// parseAuthorityPort 由实际协议确定省略的端口。显式端口始终按原值匹配。
+func parseAuthorityPort(authority string, port uint16) (netip.AddrPort, bool) {
 	var zero netip.AddrPort
-	host, port := authority, uint16(443)
+	host := authority
 	bracketed := strings.HasPrefix(host, "[")
 	if bracketed && strings.HasSuffix(host, "]") {
 		host = host[1 : len(host)-1]

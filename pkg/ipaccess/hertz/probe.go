@@ -5,12 +5,25 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/sidchai/compkg/pkg/ipaccess"
 )
 
-// Probe 仅挂在探活路由。外部请求复用同一实例的客户入口，媒体端继续核对目标地址。
+// externalProbe 专供公开固定状态路由，外部 HTTP 和 HTTPS 均按真实出口校验。
+func externalProbe(policy ipaccess.Policy, proxies []netip.Prefix) app.HandlerFunc {
+	return func(ctx context.Context, c *app.RequestContext) {
+		client, scheme := verifiedSource(c, proxies)
+		if !policy.AllowsProbe(string(c.Request.Header.Host()), client, scheme, time.Now()) {
+			c.AbortWithStatus(http.StatusForbidden)
+			return
+		}
+		c.Next(ctx)
+	}
+}
+
+// Probe 仅挂在探活路由。本机直连以外的请求交给本服务的入口判定。
 func Probe(entry app.HandlerFunc) app.HandlerFunc {
 	return func(ctx context.Context, c *app.RequestContext) {
 		c.Header("Cache-Control", "no-store")
