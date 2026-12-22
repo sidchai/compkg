@@ -40,6 +40,73 @@ func TestClientIPAccess(t *testing.T) {
 	}
 }
 
+// TestIPAccessAllClients 所有出口都要提供有效来源，且仍受 HTTPS、开关和截止时刻约束。
+func TestIPAccessAllClients(t *testing.T) {
+	const host = "192.0.2.40:8443"
+	end := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	before := end.Add(-time.Second)
+	p, err := New(true, []string{"*"}, "2030-01-01 08:00:00")
+	if err != nil || p.ClientScope() != "全部" || !p.HasExpiry() || !p.Active(before) || p.Active(end) {
+		t.Fatalf("所有出口及截止时刻校验异常 %v", err)
+	}
+	for _, ip := range []string{"203.0.113.1", "198.51.100.23", "2001:db8::5", "::ffff:192.0.2.1"} {
+		client := netip.MustParseAddr(ip)
+		if _, ok := p.Authorize(host, client, true, before); !ok {
+			t.Errorf("有效来源 %s 在截止前被拒绝", ip)
+		}
+		if _, ok := p.Authorize(host, client, false, before); ok {
+			t.Error("不应放行明文 IP 请求")
+		}
+		if _, ok := p.Authorize(host, client, true, end); ok {
+			t.Error("截止时刻仍可通过 IP 访问")
+		}
+	}
+	for _, ip := range []string{"", "0.0.0.0", "::", "::ffff:0.0.0.0", "ff02::1", "224.0.0.1", "fe80::1%en0"} {
+		client, _ := netip.ParseAddr(ip)
+		if _, ok := p.Authorize(host, client, true, before); ok {
+			t.Errorf("无效来源 %q 被放行", ip)
+		}
+	}
+	if _, ok := p.Authorize("portal.example.test", netip.Addr{}, false, end); !ok {
+		t.Error("域名不应受出口策略影响")
+	}
+	closed, err := New(false, []string{"*"}, "")
+	if err != nil || closed.Active(before) {
+		t.Fatal("关闭开关时通配符不应生效")
+	}
+	for _, clients := range [][]string{{"*", "*"}, {"*", "203.0.113.8"}, {"203.0.113.8", "*"}, {"0.0.0.0/0"}, {"::/0"}} {
+		if _, err := New(true, clients, ""); err == nil {
+			t.Errorf("接受了无效的来源列表 %v", clients)
+		}
+	}
+	if _, err := New(true, []string{"*"}, "bad-time"); err == nil {
+		t.Error("截止时间错误不能变成长期开放")
+	}
+}
+
+// TestIPAccessAllClientsMedia 所有出口模式下，链接仍只可使用已登记的媒体地址。
+func TestIPAccessAllClientsMedia(t *testing.T) {
+	now := time.Now()
+	p, err := NewMedia(true, []string{"*"}, []string{"192.0.2.40:8443"}, "")
+	if err != nil || !p.Active(now) || p.HasExpiry() {
+		t.Fatalf("媒体长期授权配置异常 %v", err)
+	}
+	if got, ok := p.Authorize("192.0.2.40:8443", testClient, true, now); !ok || got != "192.0.2.40:8443" {
+		t.Fatalf("获批目标未正确返回 %q", got)
+	}
+	for _, host := range []string{"192.0.2.40", "192.0.2.41:8443", "192.0.2.40:0", testClient.String()} {
+		if _, ok := p.Authorize(host, testClient, true, now); ok {
+			t.Errorf("媒体放行了未获批目标 %q", host)
+		}
+	}
+	if empty, err := NewMedia(true, []string{"*"}, nil, ""); err != nil || empty.Active(now) {
+		t.Error("媒体目标为空时不得启用 IP 入口")
+	}
+	if _, err := NewMedia(true, []string{"*"}, []string{"*"}, ""); err == nil {
+		t.Error("媒体目标不能使用通配符")
+	}
+}
+
 // TestIPAccessPolicy 媒体同时验证来源和目标。显式 443 与默认端口等价，非标准端口不能串用。
 func TestIPAccessPolicy(t *testing.T) {
 	end := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)

@@ -65,6 +65,21 @@ func TestIPAccessExpiryConfig(t *testing.T) {
 	}
 }
 
+// TestIPAccessWildcardScalar 验证错误的标量配置不能经 Viper 隐式转换为全部开放。
+func TestIPAccessWildcardScalar(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	viper.Set("security.allowIpAccess", true)
+	viper.Set("security.allowedIpHosts", "*")
+	defer func() {
+		msg, _ := recover().(string)
+		if !strings.Contains(msg, "allowedIpHosts") {
+			t.Fatal("标量通配符未被拒绝")
+		}
+	}()
+	MustOpenMiddleware()
+}
+
 // 同时覆盖直连 TLS、可信末跳以及缺失或多值的协议和来源。
 func TestIPAccessVerifiedTransport(t *testing.T) {
 	viper.Reset()

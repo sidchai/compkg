@@ -39,6 +39,10 @@ func MustMediaMiddleware() app.HandlerFunc {
 func mustMiddleware(media bool) app.HandlerFunc {
 	v := viper.GetViper()
 	enabled := v.GetBool("security.allowIpAccess")
+	// Viper 会将字符串拆成列表，通配符须与管理端一样显式写成 YAML 数组。
+	if value, ok := v.Get("security.allowedIpHosts").(string); enabled && ok && strings.TrimSpace(value) == "*" {
+		panic(`security.allowedIpHosts 允许全部客户出口时须使用 ["*"]`)
+	}
 	clients := v.GetStringSlice("security.allowedIpHosts")
 	// GetString 可能把错误类型（例如数组）转成空串，不能将误配当作长期授权。
 	raw := v.Get("security.ipAccessExpiresAt")
@@ -62,7 +66,7 @@ func mustMiddleware(media bool) app.HandlerFunc {
 	if err != nil {
 		panic(err)
 	}
-	log.Printf("客户入口 allowIpAccess=%t 生效=%t 设置截止时间=%t 客户出口数量=%d 媒体目标数量=%d 可信代理数量=%d", enabled, policy.Active(time.Now()), policy.HasExpiry(), len(clients), len(targets), len(proxies))
+	log.Printf("客户入口 allowIpAccess=%t 生效=%t 设置截止时间=%t 客户出口=%s 媒体目标数量=%d 可信代理数量=%d", enabled, policy.Active(time.Now()), policy.HasExpiry(), policy.ClientScope(), len(targets), len(proxies))
 	return middleware(policy, proxies, media)
 }
 

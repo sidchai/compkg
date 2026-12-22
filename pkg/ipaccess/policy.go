@@ -14,19 +14,29 @@ import (
 // Policy 为启动时编译的只读策略。零值允许域名，拒绝所有 IP 入口。
 type Policy struct {
 	clients    map[netip.Addr]struct{}
+	allClients bool                      // 仅客户出口允许单独配置 ["*"]，不影响代理、服务来源和媒体目标。
 	mediaHosts map[netip.AddrPort]string // 仅媒体服务设置，空名单不允许 IP 播放或下载。
 	until      *time.Time                // nil 表示不设截止时间，显式配置的零时刻仍按已到期处理。
 }
 
-// New 按客户出口 IP 精确匹配，不把端口、网段、目标 Host 或代理本身当作客户授权。
+// New 编译客户出口名单。只有单独的 ["*"] 表示所有出口，空名单仍关闭 IP 入口。
 func New(enabled bool, clients []string, expiresAt string) (Policy, error) {
 	if !enabled || len(clients) == 0 {
 		return Policy{}, nil
 	}
 	p := Policy{clients: make(map[netip.Addr]struct{}, len(clients))}
 	for i, raw := range clients {
-		addr, err := netip.ParseAddr(strings.TrimSpace(raw))
-		if err != nil || addr.Zone() != "" || addr.Unmap().IsUnspecified() || addr.Unmap().IsMulticast() {
+		value := strings.TrimSpace(raw)
+		if value == "*" {
+			if len(clients) != 1 {
+				return Policy{}, errors.New(`security.allowedIpHosts 的 "*" 只能单独配置，不能重复或与 IP 混用`)
+			}
+			// 继续校验截止时间，避免所有出口模式跳过到期限制。
+			p.allClients = true
+			continue
+		}
+		addr, err := netip.ParseAddr(value)
+		if err != nil || !validClientIP(addr) {
 			return Policy{}, fmt.Errorf("security.allowedIpHosts 第 %d 项须为单个客户出口 IP，不带端口或网段", i+1)
 		}
 		p.clients[addr.Unmap()] = struct{}{}
@@ -39,6 +49,23 @@ func New(enabled bool, clients []string, expiresAt string) (Policy, error) {
 		p.until = &until
 	}
 	return p, nil
+}
+
+// validClientIP 两种模式都要求可识别的单个来源，不能将来源缺失当作任意客户。
+func validClientIP(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	addr = addr.Unmap()
+	return !addr.IsUnspecified() && !addr.IsMulticast()
+}
+
+// ClientScope 供启动日志显示来源范围，不记录客户地址，也不将通配符计为一个客户。
+func (p Policy) ClientScope() string {
+	if p.allClients {
+		return "全部"
+	}
+	return fmt.Sprintf("名单(%d)", len(p.clients))
 }
 
 // NewMedia 在客户来源策略上叠加独立的媒体目标校验，避免将任意请求地址写进播放链接。
@@ -85,7 +112,7 @@ func (p Policy) HasExpiry() bool {
 
 // Active 没有获批入口时始终拒绝。设置期限后每次请求核对时间，截止时刻起拒绝新请求。
 func (p Policy) Active(now time.Time) bool {
-	return len(p.clients) > 0 && (p.mediaHosts == nil || len(p.mediaHosts) > 0) &&
+	return (p.allClients || len(p.clients) > 0) && (p.mediaHosts == nil || len(p.mediaHosts) > 0) &&
 		(p.until == nil || now.Before(*p.until))
 }
 
@@ -99,10 +126,11 @@ func (p Policy) Authorize(host string, client netip.Addr, https bool, now time.T
 	if !target.IsValid() {
 		return "", true
 	}
-	if !https || !p.Active(now) {
+	if !https || !p.Active(now) || !validClientIP(client) {
 		return "", false
 	}
-	if _, allowed := p.clients[client.Unmap()]; !allowed {
+	// 所有出口模式仅省略客户名单匹配，后续媒体目标和业务权限照常校验。
+	if _, allowed := p.clients[client.Unmap()]; !p.allClients && !allowed {
 		return "", false
 	}
 	if p.mediaHosts != nil {
