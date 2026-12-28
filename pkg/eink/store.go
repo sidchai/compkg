@@ -271,10 +271,18 @@ func FilterPending(db *gorm.DB, pending bool) *gorm.DB {
 	}
 	return db.Where("NOT " + pendingExpr)
 }
+
+// FilterModel matches the effective SG601 model after joining active settings as ds.
+// Compare each column separately: combining different MySQL collations in COALESCE
+// can fail with error 1267 even when there is no matching settings row.
+func FilterModel(db *gorm.DB) *gorm.DB {
+	return db.Where("(ds.device_new_type=? OR (NULLIF(ds.device_new_type,'') IS NULL AND d.device_type=?))", Model, Model)
+}
+
 func Targets(db *gorm.DB) *gorm.DB {
-	return JoinTarget(db.Table("device d").Joins("LEFT JOIN device_setting ds ON ds.device_no=d.device_no AND ds.status=0")).
+	devices := db.Table("device d").Joins("LEFT JOIN device_setting ds ON ds.device_no=d.device_no AND ds.status=0").Where("d.status=0")
+	return JoinTarget(FilterModel(devices)).
 		Joins("LEFT JOIN eink_cover ea ON ea.company=d.account_id AND ea.id=es.cover_id").
-		Where("d.status=0 AND COALESCE(NULLIF(ds.device_new_type,''),d.device_type)=?", Model).
 		Select(`d.id device_id,d.account_id company,d.command_epoch epoch,d.device_no,d.device_version firmware, 'SG601' model,d.online_status online,d.record_status recording,d.device_group_id group_id,
  COALESCE(eb.cover_id,0) specified,COALESCE(eb.revision,0) revision,COALESCE(ep.cover_id,0) default_id,COALESCE(ec.id,0) cover_id,COALESCE(ec.version,0) version,
  ec.name,COALESCE(NULLIF(ec.strategy,''),'IMMEDIATE') strategy,es.cover_id actual_id,es.version actual_version,es.confirmed,es.observed,es.last_detail,es.trusted,ea.name actual_name`)
